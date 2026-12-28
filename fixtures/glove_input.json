@@ -1,0 +1,31 @@
+{
+  "mode": "coalition-clear",
+  "coalition": [
+    {"id": "L", "cost": 0, "reserve_utility": 0, "weight": 1},
+    {"id": "R1", "cost": 0, "reserve_utility": 0, "weight": 1},
+    {"id": "R2", "cost": 0, "reserve_utility": 0, "weight": 1}
+  ],
+  "tasks": [
+    {"id": "tL", "agent": "L", "deps": [], "planned_duration": 1, "actual_start": 0, "actual_end": 1, "qa_status": "pass", "quality_score": 1, "value_weight": 1},
+    {"id": "tR1", "agent": "R1", "deps": [], "planned_duration": 1, "actual_start": 0, "actual_end": 1, "qa_status": "pass", "quality_score": 1, "value_weight": 1},
+    {"id": "tR2", "agent": "R2", "deps": [], "planned_duration": 1, "actual_start": 0, "actual_end": 1, "qa_status": "pass", "quality_score": 1, "value_weight": 1}
+  ],
+  "contract": {
+    "total_pool": 90,
+    "allocation_rule": "shapley",
+    "coalition_values": {
+      "L": 0,
+      "R1": 0,
+      "R2": 0,
+      "L,R1": 1,
+      "L,R2": 1,
+      "R1,R2": 0,
+      "L,R1,R2": 1
+    }
+  },
+  "disputes": [
+    {"id": "dL", "claimant": "L", "type": "underpaid_vs_core"},
+    {"id": "dR1", "claimant": "R1", "type": "underpaid_vs_core"},
+    {"id": "dR2", "claimant": "R2", "type": "underpaid_vs_core"}
+  ]
+}
