@@ -1,0 +1,51 @@
+# Coalition Clearing Referee
+
+> Deterministic, zero-LLM referee for multi-agent coalition clearing, DAG delay blame, SLA settlement, and dispute arbitration. Engine id: `clearing`. Version: `0.1.0`.
+
+## What it does
+
+Takes a coalition of agents, a task DAG with planned and actual timing, QA outcomes, SLA deadlines, a payout contract, and optional disputes. Returns a mechanism-design audit, critical-path delay blame, exact Shapley clearing, a budget-balanced settlement ledger, advisory dispute rulings, optional counterfactual payout deltas, and a SHA-256 receipt.
+
+## Surfaces
+
+- CLI: `node clearing_cli.mjs` — stdin JSON, canonical JSON stdout, exit 0 on `ok`, exit 2 on `invalid_input`
+- stdio MCP: `node clearing_mcp_stdio.mjs` — JSON-RPC 2.0, newline-delimited JSON and Content-Length framing
+- Cloudflare Worker: `POST /mcp`, `POST /v1/clear`, `GET /health`, `GET /.well-known/agent.json`, `GET /.well-known/mcp/server-card.json`
+- Live Worker (Cloudflare Workers Free Tier, stateless): `https://coalition-clearing-referee.j-meitz.workers.dev` — `POST /mcp`, `POST /v1/clear`, `GET /health`, `GET /.well-known/agent.json`, `GET /.well-known/mcp/server-card.json`. Verified live on 2026-12-28: those endpoints returned HTTP 200, and `result_sha256` for `demo_input.json` and the 12-agent × 128-task hosted default matched the local CLI for the same operations.
+
+## MCP tools
+
+1. `validate_coalition_contract`
+2. `audit_contract_incentives`
+3. `attribute_dag_delay_blame`
+4. `compute_shapley_clearing`
+5. `check_core_stability`
+6. `compute_sla_settlement`
+7. `arbitrate_disputes`
+8. `run_counterfactual_sensitivity`
+9. `generate_settlement_receipt`
+10. `clear_coalition_step`
+
+## Defaults
+
+- Local CLI / stdio: if `operations` is omitted, run all 9 operations.
+- Hosted Worker: if `operations` is omitted, run all operations except `run_counterfactual_sensitivity`.
+- Hosted work budget: 20,000,000 units. Oversized calls return `invalid_input` with `work_budget_exceeded`.
+- `options.seed` is rejected. The engine is deterministic.
+- `options.counterfactual_max_tasks` is an optional integer 1..128 (default 32).
+
+## Zero-basis fallback
+
+If every allocation weight is 0, split by agent `weight`. If every agent `weight` is also 0, split equally `1/n`.
+
+## Caps
+
+- 1–64 agents, 1–128 tasks, ≤32 disputes
+- Exact Shapley / `vcg_bonus` / core checks: at most `exact_shapley_max_agents` (default 12)
+- 64 agents is accepted with `allocation_rule: "proportional"`
+
+## Verify
+
+```
+./verify check
+```

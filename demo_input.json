@@ -1,0 +1,68 @@
+{
+  "mode": "coalition-clear",
+  "coalition": [
+    {"id": "research", "cost": 10, "reserve_utility": 0, "weight": 1},
+    {"id": "build", "cost": 20, "reserve_utility": 0, "weight": 1},
+    {"id": "qa", "cost": 5, "reserve_utility": 0, "weight": 1}
+  ],
+  "tasks": [
+    {
+      "id": "t1_research",
+      "agent": "research",
+      "deps": [],
+      "planned_duration": 2,
+      "actual_start": 0,
+      "actual_end": 4,
+      "sla_deadline": 3,
+      "qa_status": "pass",
+      "quality_score": 1,
+      "value_weight": 3
+    },
+    {
+      "id": "t2_build",
+      "agent": "build",
+      "deps": ["t1_research"],
+      "planned_duration": 3,
+      "actual_start": 4,
+      "actual_end": 7,
+      "sla_deadline": 6,
+      "qa_status": "pass",
+      "quality_score": 1,
+      "value_weight": 5
+    },
+    {
+      "id": "t3_qa",
+      "agent": "qa",
+      "deps": ["t2_build"],
+      "planned_duration": 2,
+      "actual_start": 7,
+      "actual_end": 9,
+      "sla_deadline": 7,
+      "qa_status": "partial",
+      "quality_score": 0.8,
+      "value_weight": 2
+    }
+  ],
+  "contract": {
+    "total_pool": 100,
+    "min_quality_gate": 0.5,
+    "late_penalty_per_unit": 2,
+    "max_penalty_cap": 20,
+    "fail_forfeit_fraction": 1,
+    "allocation_rule": "shapley"
+  },
+  "disputes": [
+    {"id": "d1", "claimant": "build", "type": "upstream_blocked", "task": "t2_build"},
+    {"id": "d2", "claimant": "qa", "type": "wrongful_delay_blame"},
+    {"id": "d3", "claimant": "research", "type": "wrongful_delay_blame"}
+  ],
+  "operations": [
+    "audit_contract_incentives",
+    "compute_sla_settlement"
+  ],
+  "options": {
+    "tol": 1e-9,
+    "float_digits": 9,
+    "exact_shapley_max_agents": 12
+  }
+}

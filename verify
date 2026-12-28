@@ -1,0 +1,1017 @@
+#!/usr/bin/env node
+/**
+ * Deterministic verification for Coalition Clearing Referee.
+ * Usage: ./verify check
+ * No network. No npm packages.
+ */
+import { spawn } from "node:child_process";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  HOSTED_DEFAULT_OPERATIONS,
+  LOCAL_DEFAULT_OPERATIONS,
+  canonicalJson,
+  characteristicFunctionFromInput,
+  clearCoalition,
+  runTool,
+  sha256HexWeb,
+} from "./src/clearing_core.mjs";
+import worker from "./worker.mjs";
+
+const ROOT = dirname(fileURLToPath(import.meta.url));
+const tests = [];
+let passed = 0;
+let failed = 0;
+
+function test(name, fn) {
+  tests.push({ name, fn });
+}
+
+function assert(cond, msg) {
+  if (!cond) throw new Error(msg || "assertion failed");
+}
+
+function almost(a, b, eps = 1e-9) {
+  return Math.abs(a - b) <= eps;
+}
+
+function loadJson(rel) {
+  return JSON.parse(readFileSync(join(ROOT, rel), "utf8"));
+}
+
+function clone(v) {
+  return JSON.parse(JSON.stringify(v));
+}
+
+function demo() {
+  const d = loadJson("demo_input.json");
+  delete d.operations;
+  return d;
+}
+
+function glove() {
+  return loadJson("fixtures/glove_input.json");
+}
+
+function agentRow(settlement, id) {
+  return settlement.agents.find((a) => a.id === id);
+}
+
+function taskRow(delay, id) {
+  return delay.tasks.find((t) => t.id === id);
+}
+
+function runCli(input) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [join(ROOT, "clearing_cli.mjs")], {
+      cwd: ROOT,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (c) => {
+      stdout += c;
+    });
+    child.stderr.on("data", (c) => {
+      stderr += c;
+    });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      resolve({ code, stdout, stderr });
+    });
+    child.stdin.end(typeof input === "string" ? input : JSON.stringify(input));
+  });
+}
+
+function listFiles(dir, acc = []) {
+  for (const name of readdirSync(dir)) {
+    if (name === ".git" || name === "node_modules") continue;
+    const p = join(dir, name);
+    const st = statSync(p);
+    if (st.isDirectory()) listFiles(p, acc);
+    else acc.push(`${p}:${st.size}:${st.mtimeMs}`);
+  }
+  return acc.sort();
+}
+
+function maxFixture() {
+  const coalition = [];
+  const tasks = [];
+  for (let i = 0; i < 12; i++) {
+    coalition.push({ id: `a${String(i).padStart(2, "0")}`, cost: 1, reserve_utility: 0, weight: 1 });
+  }
+  for (let i = 0; i < 128; i++) {
+    const agent = coalition[i % 12].id;
+    const deps = [];
+    if (i >= 12) deps.push(`t${String(i - 12).padStart(3, "0")}`);
+    if (i >= 24 && i % 3 === 0) deps.push(`t${String(i - 24).padStart(3, "0")}`);
+    const planned = 1 + (i % 3);
+    const delay = i % 11 === 0 ? 2 : 0;
+    const start = i >= 12 ? planned * Math.floor((i - 12) / 12) + (i % 11 === 0 ? 1 : 0) : 0;
+    tasks.push({
+      id: `t${String(i).padStart(3, "0")}`,
+      agent,
+      deps,
+      planned_duration: planned,
+      actual_start: start,
+      actual_end: start + planned + delay,
+      sla_deadline: start + planned + 1,
+      qa_status: i % 17 === 0 ? "partial" : "pass",
+      quality_score: i % 17 === 0 ? 0.8 : 1,
+      value_weight: 1 + (i % 5),
+    });
+  }
+  // Repair actual_start so no task starts before dependency completion.
+  const byId = new Map(tasks.map((t) => [t.id, t]));
+  const order = tasks.map((t) => t.id);
+  for (const id of order) {
+    const t = byId.get(id);
+    let ready = 0;
+    for (const d of t.deps) ready = Math.max(ready, byId.get(d).actual_end);
+    if (t.actual_start < ready) {
+      const dur = t.actual_end - t.actual_start;
+      t.actual_start = ready;
+      t.actual_end = ready + dur;
+    }
+  }
+  return {
+    mode: "coalition-clear",
+    coalition,
+    tasks,
+    contract: {
+      total_pool: 1000,
+      min_quality_gate: 0.5,
+      late_penalty_per_unit: 1,
+      max_penalty_cap: 50,
+      fail_forfeit_fraction: 1,
+      allocation_rule: "shapley",
+    },
+    disputes: [
+      { id: "d1", claimant: "a00", type: "wrongful_delay_blame" },
+      { id: "d2", claimant: "a01", type: "underpaid_vs_core" },
+    ],
+    options: { float_digits: 9, exact_shapley_max_agents: 12, counterfactual_max_tasks: 32 },
+  };
+}
+
+function cpuMs(start) {
+  const d = process.cpuUsage(start);
+  return (d.user + d.system) / 1000;
+}
+
+async function measureOp(input, operations, rounds = 15, runtime = { hosted: false }) {
+  const payload = { ...clone(input), operations };
+  for (let i = 0; i < 6; i++) await clearCoalition(payload, runtime);
+  const samples = [];
+  for (let i = 0; i < rounds; i++) {
+    const start = process.cpuUsage();
+    await clearCoalition(payload, runtime);
+    samples.push(cpuMs(start));
+  }
+  samples.sort((a, b) => a - b);
+  return samples[Math.floor(samples.length / 2)];
+}
+
+async function runBenchmark() {
+  const fixture = maxFixture();
+  const ops = LOCAL_DEFAULT_OPERATIONS.slice();
+  const perOp = {};
+  for (const op of ops) {
+    perOp[op] = await measureOp(fixture, [op], 15);
+    console.log(`CPU ${op}: ${perOp[op].toFixed(3)} ms`);
+  }
+  const combinedLocal = await measureOp(fixture, ops, 15, { hosted: false });
+  const combinedHosted = await measureOp(fixture, HOSTED_DEFAULT_OPERATIONS.slice(), 15, { hosted: true });
+  console.log(`CPU combined local default (9 ops): ${combinedLocal.toFixed(3)} ms`);
+  console.log(`CPU combined hosted default (8 ops): ${combinedHosted.toFixed(3)} ms`);
+  return {
+    fixture: "12 agents x 128 tasks",
+    per_operation_cpu_ms: perOp,
+    combined_local_cpu_ms: combinedLocal,
+    combined_hosted_cpu_ms: combinedHosted,
+  };
+}
+
+// --- 36 spec tests ---
+
+test("01 demo makespans and project delay", async () => {
+  const r = await clearCoalition({ ...demo(), operations: ["attribute_dag_delay_blame"] });
+  assert(r.status === "ok", r.errors);
+  assert(r.delay_attribution.planned_makespan === 7);
+  assert(r.delay_attribution.actual_makespan === 9);
+  assert(r.delay_attribution.project_delay === 2);
+});
+
+test("02 demo intrinsic and inherited delays", async () => {
+  const r = await clearCoalition({ ...demo(), operations: ["attribute_dag_delay_blame"] });
+  const t1 = taskRow(r.delay_attribution, "t1_research");
+  const t2 = taskRow(r.delay_attribution, "t2_build");
+  const t3 = taskRow(r.delay_attribution, "t3_qa");
+  assert(t1.intrinsic_delay === 2);
+  assert(t2.intrinsic_delay === 0 && t2.inherited_delay === 2);
+  assert(t3.intrinsic_delay === 0 && t3.inherited_delay === 2);
+});
+
+test("03 demo blame does not charge blocked agents", async () => {
+  const r = await clearCoalition({ ...demo(), operations: ["attribute_dag_delay_blame"] });
+  const by = Object.fromEntries(r.delay_attribution.agents.map((a) => [a.id, a.blamed_delay]));
+  assert(by.research === 2);
+  assert(by.build === 0);
+  assert(by.qa === 0);
+});
+
+test("04 self-start delay is charged as own wait", async () => {
+  const input = demo();
+  input.tasks[1].actual_start = 6;
+  input.tasks[1].actual_end = 9;
+  input.tasks[2].actual_start = 9;
+  input.tasks[2].actual_end = 11;
+  const r = await clearCoalition({ ...input, operations: ["attribute_dag_delay_blame"] });
+  const t2 = taskRow(r.delay_attribution, "t2_build");
+  assert(t2.ready === 4);
+  assert(t2.self_start_delay === 2);
+  assert(t2.own_delay >= 2);
+});
+
+test("05 two late sinks sharing an upstream laggard", async () => {
+  const input = {
+    coalition: [
+      { id: "up", cost: 0, weight: 1 },
+      { id: "s1", cost: 0, weight: 1 },
+      { id: "s2", cost: 0, weight: 1 },
+    ],
+    tasks: [
+      { id: "u", agent: "up", deps: [], planned_duration: 2, actual_start: 0, actual_end: 4 },
+      { id: "a", agent: "s1", deps: ["u"], planned_duration: 1, actual_start: 4, actual_end: 5 },
+      { id: "b", agent: "s2", deps: ["u"], planned_duration: 1, actual_start: 4, actual_end: 5 },
+    ],
+    contract: { total_pool: 10, allocation_rule: "proportional" },
+    operations: ["attribute_dag_delay_blame"],
+  };
+  const r = await clearCoalition(input);
+  assert(r.status === "ok", JSON.stringify(r.errors));
+  assert(r.delay_attribution.blame_traces.length === 2);
+  const sinks = r.delay_attribution.blame_traces.map((t) => t.sink).sort();
+  assert(sinks[0] === "a" && sinks[1] === "b");
+  const up = r.delay_attribution.agents.find((a) => a.id === "up");
+  const sumCharges = r.delay_attribution.blame_traces.reduce(
+    (s, tr) => s + tr.charges.reduce((x, c) => x + c.charge, 0),
+    0,
+  );
+  assert(almost(up.blamed_delay, sumCharges));
+  assert(up.blamed_delay > 0);
+});
+
+test("06 controlling predecessor tie prefers smallest task id", async () => {
+  const input = {
+    coalition: [
+      { id: "a", cost: 0 },
+      { id: "b", cost: 0 },
+      { id: "c", cost: 0 },
+    ],
+    tasks: [
+      { id: "t_b", agent: "b", deps: [], planned_duration: 2, actual_start: 0, actual_end: 3 },
+      { id: "t_a", agent: "a", deps: [], planned_duration: 2, actual_start: 0, actual_end: 3 },
+      { id: "t_c", agent: "c", deps: ["t_b", "t_a"], planned_duration: 1, actual_start: 3, actual_end: 4 },
+    ],
+    contract: { total_pool: 9, allocation_rule: "proportional" },
+    operations: ["attribute_dag_delay_blame"],
+  };
+  const r = await clearCoalition(input);
+  const t = taskRow(r.delay_attribution, "t_c");
+  assert(t.controlling_predecessor === "t_a");
+});
+
+test("07 topological order tie-break and shuffle invariance of order", async () => {
+  const input = {
+    coalition: [
+      { id: "a", cost: 0 },
+      { id: "b", cost: 0 },
+    ],
+    tasks: [
+      { id: "t2", agent: "b", deps: [], planned_duration: 1, actual_start: 0, actual_end: 1 },
+      { id: "t1", agent: "a", deps: [], planned_duration: 1, actual_start: 0, actual_end: 1 },
+    ],
+    contract: { total_pool: 2, allocation_rule: "proportional" },
+    operations: ["validate_coalition_contract"],
+  };
+  const r1 = await clearCoalition(input);
+  const shuffled = clone(input);
+  shuffled.tasks.reverse();
+  const r2 = await clearCoalition(shuffled);
+  assert(r1.validation.topological_order.join(",") === "t1,t2");
+  assert(r2.validation.topological_order.join(",") === "t1,t2");
+});
+
+test("08 cycle is invalid_input", async () => {
+  const input = demo();
+  input.tasks[0].deps = ["t3_qa"];
+  const r = await clearCoalition(input);
+  assert(r.status === "invalid_input");
+  assert(r.errors.some((e) => e.includes("tasks contain a cycle")));
+});
+
+test("09 actual_start before dependency completion is invalid", async () => {
+  const input = demo();
+  input.tasks[1].actual_start = 1;
+  input.tasks[1].actual_end = 4;
+  const r = await clearCoalition(input);
+  assert(r.status === "invalid_input");
+  assert(r.errors.some((e) => e.includes("actual_start")));
+});
+
+test("10 SLA attribution charges research 4 units", async () => {
+  const r = await clearCoalition({ ...demo(), operations: ["attribute_dag_delay_blame"] });
+  const by = Object.fromEntries(r.delay_attribution.agents.map((a) => [a.id, a.sla_delay_units]));
+  assert(by.research === 4);
+  assert(by.build === 0);
+  assert(by.qa === 0);
+});
+
+test("11 deadline tighter than plan charges residual to root", async () => {
+  const input = {
+    coalition: [{ id: "root", cost: 0 }],
+    tasks: [
+      {
+        id: "r",
+        agent: "root",
+        deps: [],
+        planned_duration: 5,
+        actual_start: 0,
+        actual_end: 5,
+        sla_deadline: 3,
+      },
+    ],
+    contract: { total_pool: 10, allocation_rule: "proportional", late_penalty_per_unit: 1 },
+    operations: ["attribute_dag_delay_blame"],
+  };
+  const r = await clearCoalition(input);
+  assert(r.status === "ok", JSON.stringify(r.errors));
+  const trace = r.delay_attribution.sla_traces[0];
+  assert(trace.lateness === 2);
+  assert(trace.residual && trace.residual.note === "deadline_tighter_than_plan");
+  assert(r.warnings.some((w) => w.includes("deadline_tighter_than_plan")));
+});
+
+test("12 penalty cap binds and sets penalty_capped", async () => {
+  const input = demo();
+  input.contract.max_penalty_cap = 3;
+  const r = await clearCoalition({ ...input, operations: ["compute_sla_settlement"] });
+  const research = agentRow(r.settlement, "research");
+  assert(research.sla_penalty === 3);
+  assert(research.penalty_capped === true);
+});
+
+test("13 penalty plus forfeit never exceed gross", async () => {
+  const input = demo();
+  input.contract.max_penalty_cap = 1000;
+  input.contract.late_penalty_per_unit = 100;
+  const r = await clearCoalition({ ...input, operations: ["compute_sla_settlement"] });
+  for (const a of r.settlement.agents) {
+    assert(a.quality_forfeit + a.sla_penalty <= a.gross + 1e-9);
+  }
+});
+
+test("14 derived characteristic function for the demo chain", async () => {
+  const cf = await characteristicFunctionFromInput(demo());
+  const v = cf.coalition_values;
+  assert(v.research === 3);
+  assert(v["build,research"] === 8);
+  assert(v["qa,research"] === 3);
+  assert(v["build,qa,research"] === 9.6);
+  assert(v.build === 0);
+  assert(v.qa === 0);
+  assert(v["build,qa"] === 0);
+});
+
+test("15 demo Shapley matches hand calculation", async () => {
+  const r = await clearCoalition({ ...demo(), operations: ["compute_shapley_clearing"] });
+  assert(almost(r.shapley.values.research, 6.033333333));
+  assert(almost(r.shapley.values.build, 3.033333333));
+  assert(almost(r.shapley.values.qa, 0.533333333));
+});
+
+test("16 Shapley efficiency on demo, glove, and generated games", async () => {
+  const d = await clearCoalition({ ...demo(), operations: ["compute_shapley_clearing"] });
+  assert(almost(d.shapley.efficiency_sum, d.shapley.v_grand));
+  const g = await clearCoalition({ ...glove(), operations: ["compute_shapley_clearing"] });
+  assert(almost(g.shapley.efficiency_sum, g.shapley.v_grand));
+  const gen = demo();
+  gen.contract.coalition_values = {
+    build: 1,
+    qa: 1,
+    research: 1,
+    "build,qa": 3,
+    "build,research": 3,
+    "qa,research": 3,
+    "build,qa,research": 6,
+  };
+  const x = await clearCoalition({ ...gen, operations: ["compute_shapley_clearing"] });
+  assert(almost(x.shapley.efficiency_sum, 6));
+});
+
+test("17 glove Shapley 2/3, 1/6, 1/6", async () => {
+  const r = await clearCoalition({ ...glove(), operations: ["compute_shapley_clearing"] });
+  assert(almost(r.shapley.values.L, 0.666666667));
+  assert(almost(r.shapley.values.R1, 0.166666667));
+  assert(almost(r.shapley.values.R2, 0.166666667));
+});
+
+test("18 glove Shapley not in core", async () => {
+  const r = await clearCoalition({ ...glove(), operations: ["check_core_stability"] });
+  assert(r.core.stable === false);
+  assert(r.core.violation_count === 2);
+  assert(almost(r.core.max_violation_slack, 0.166666667));
+});
+
+test("19 convex generated game: Shapley in core", async () => {
+  const input = demo();
+  input.contract.coalition_values = {
+    build: 1,
+    qa: 1,
+    research: 1,
+    "build,qa": 4,
+    "build,research": 4,
+    "qa,research": 4,
+    "build,qa,research": 9,
+  };
+  const r = await clearCoalition({ ...input, operations: ["check_core_stability"] });
+  assert(r.core.stable === true);
+  assert(r.core.violation_count === 0);
+});
+
+test("20 coalition_values missing/unsorted/unknown rejected", async () => {
+  const base = glove();
+  const missing = clone(base);
+  delete missing.contract.coalition_values["L,R1"];
+  const r1 = await clearCoalition(missing);
+  assert(r1.status === "invalid_input");
+  const unsorted = clone(base);
+  unsorted.contract.coalition_values["R1,L"] = unsorted.contract.coalition_values["L,R1"];
+  delete unsorted.contract.coalition_values["L,R1"];
+  const r2 = await clearCoalition(unsorted);
+  assert(r2.status === "invalid_input");
+  assert(r2.errors.some((e) => e.includes("unsorted")));
+  const unknown = clone(base);
+  unknown.contract.coalition_values["L,ZZ"] = 1;
+  const r3 = await clearCoalition(unknown);
+  assert(r3.status === "invalid_input");
+});
+
+test("21 proportional weights and zero-basis fallback", async () => {
+  const input = demo();
+  input.contract.allocation_rule = "proportional";
+  const r = await clearCoalition({ ...input, operations: ["compute_shapley_clearing"] });
+  // research 3, build 5, qa 1.6; weights 1
+  const sum = 3 + 5 + 1.6;
+  assert(almost(r.clearing.gross_shares.research, (100 * 3) / sum, 1e-8));
+  assert(almost(r.clearing.gross_shares.build, (100 * 5) / sum, 1e-8));
+  assert(almost(r.clearing.gross_shares.qa, (100 * 1.6) / sum, 1e-8));
+  assert(almost(r.clearing.gross_shares.research + r.clearing.gross_shares.build + r.clearing.gross_shares.qa, 100));
+  const zero = demo();
+  zero.contract.allocation_rule = "proportional";
+  for (const t of zero.tasks) t.value_weight = 0;
+  const z = await clearCoalition({ ...zero, operations: ["compute_shapley_clearing"] });
+  assert(z.clearing.fallback === "agent_weight");
+  const zShares = Object.values(z.clearing.gross_shares);
+  assert(zShares.every((s) => almost(s, 100 / 3, 1e-8)));
+  assert(almost(zShares.reduce((s, v) => s + v, 0), 100));
+  const eq = clone(zero);
+  for (const a of eq.coalition) a.weight = 0;
+  const e = await clearCoalition({ ...eq, operations: ["compute_shapley_clearing"] });
+  assert(e.clearing.fallback === "equal_split");
+  const shares = Object.values(e.clearing.gross_shares);
+  assert(shares.every((s) => almost(s, 100 / 3, 1e-8)));
+  assert(almost(shares.reduce((s, v) => s + v, 0), 100));
+});
+
+test("22 vcg_bonus weights by max(0, MC_i)", async () => {
+  const input = demo();
+  input.contract.allocation_rule = "vcg_bonus";
+  const r = await clearCoalition({ ...input, operations: ["compute_shapley_clearing"] });
+  // MC research = 9.6-0 = 9.6, build = 9.6-3 = 6.6, qa = 9.6-8 = 1.6
+  const sum = 9.6 + 6.6 + 1.6;
+  assert(almost(r.clearing.weights.research, 9.6));
+  assert(almost(r.clearing.weights.build, 6.6));
+  assert(almost(r.clearing.weights.qa, 1.6));
+  assert(almost(r.clearing.gross_shares.research + r.clearing.gross_shares.build + r.clearing.gross_shares.qa, 100));
+  assert(r.clearing.gross_shares.research > r.clearing.gross_shares.build);
+  void sum;
+});
+
+test("23 gross shares sum exactly to total_pool", async () => {
+  const r = await clearCoalition({ ...demo(), operations: ["compute_shapley_clearing"] });
+  const sum =
+    r.clearing.gross_shares.research + r.clearing.gross_shares.build + r.clearing.gross_shares.qa;
+  assert(sum === 100);
+});
+
+test("24 partial delivery qa factor 0.8 forfeit 1.111111111", async () => {
+  const r = await clearCoalition({ ...demo(), operations: ["compute_sla_settlement"] });
+  const qa = agentRow(r.settlement, "qa");
+  assert(almost(qa.quality_factor, 0.8));
+  assert(almost(qa.quality_forfeit, 1.111111111));
+});
+
+test("25 fail/below-gate forfeits fail_forfeit_fraction of that task weight", async () => {
+  const input = demo();
+  input.tasks[2].qa_status = "fail";
+  input.tasks[2].quality_score = 0;
+  input.contract.fail_forfeit_fraction = 1;
+  const r = await clearCoalition({ ...input, operations: ["compute_sla_settlement"] });
+  const qa = agentRow(r.settlement, "qa");
+  assert(almost(qa.quality_factor, 0));
+  assert(almost(qa.quality_forfeit, qa.gross));
+});
+
+test("26 penalty redistribution vs client retention", async () => {
+  const r = await clearCoalition({ ...demo(), operations: ["compute_sla_settlement"] });
+  assert(agentRow(r.settlement, "build").upstream_credit === 4);
+  assert(agentRow(r.settlement, "qa").upstream_credit === 4);
+  const noInherit = {
+    coalition: [
+      { id: "late", cost: 0, weight: 1 },
+      { id: "ok", cost: 0, weight: 1 },
+    ],
+    tasks: [
+      { id: "t_late", agent: "late", deps: [], planned_duration: 2, actual_start: 0, actual_end: 4, sla_deadline: 2 },
+      { id: "t_ok", agent: "ok", deps: [], planned_duration: 2, actual_start: 0, actual_end: 2, sla_deadline: 3 },
+    ],
+    contract: { total_pool: 20, allocation_rule: "proportional", late_penalty_per_unit: 2, max_penalty_cap: 20 },
+    operations: ["compute_sla_settlement", "attribute_dag_delay_blame"],
+  };
+  const n = await clearCoalition(noInherit);
+  assert(n.status === "ok", JSON.stringify(n.errors));
+  const inherited = n.delay_attribution.agents.reduce((s, a) => s + a.inherited_delay, 0);
+  assert(inherited <= 1e-9);
+  assert(n.settlement.penalties_redistributed === false);
+  assert(n.settlement.penalty_sum > 0);
+  assert(almost(n.settlement.client_retained, n.settlement.forfeit_sum + n.settlement.penalty_sum));
+});
+
+test("27 budget balance demo 98.888888889 + 1.111111111 = 100", async () => {
+  const r = await clearCoalition({ ...demo(), operations: ["compute_sla_settlement"] });
+  assert(almost(r.settlement.net_sum, 98.888888889));
+  assert(almost(r.settlement.client_retained, 1.111111111));
+  assert(almost(r.settlement.net_sum + r.settlement.client_retained, 100));
+  assert(r.settlement.budget_balanced === true);
+});
+
+test("28 IR audit flags agent whose gross < cost + reserve", async () => {
+  const input = demo();
+  input.coalition.find((a) => a.id === "qa").cost = 50;
+  const r = await clearCoalition({ ...input, operations: ["audit_contract_incentives"] });
+  assert(r.audit.individual_rationality.satisfied === false);
+  const qa = r.audit.individual_rationality.agents.find((a) => a.id === "qa");
+  assert(qa.ir_satisfied === false);
+});
+
+test("29 shirking check flags profitable failure", async () => {
+  const input = glove();
+  input.contract.fail_forfeit_fraction = 0;
+  input.contract.late_penalty_per_unit = 0;
+  input.tasks[0].qa_status = "partial";
+  input.tasks[0].quality_score = 0.6;
+  const r = await clearCoalition({ ...input, operations: ["audit_contract_incentives"] });
+  const L = r.audit.shirking.agents.find((a) => a.id === "L");
+  assert(L.shirk_profitable === true, JSON.stringify(L));
+  assert(r.audit.shirking.trap_detected === true);
+});
+
+test("30 demo disputes d1 upheld, d2 rejected, d3 rejected", async () => {
+  const r = await clearCoalition({ ...demo(), operations: ["arbitrate_disputes"] });
+  const by = Object.fromEntries(r.disputes.rulings.map((d) => [d.id, d.ruling]));
+  assert(by.d1 === "upheld");
+  assert(by.d2 === "rejected");
+  assert(by.d3 === "rejected");
+});
+
+test("31 glove underpaid_vs_core MC rule", async () => {
+  const r = await clearCoalition({ ...glove(), operations: ["arbitrate_disputes"] });
+  const by = Object.fromEntries(r.disputes.rulings.map((d) => [d.claimant, d.ruling]));
+  assert(by.L === "upheld");
+  assert(by.R1 === "rejected");
+  assert(by.R2 === "rejected");
+});
+
+test("32 counterfactual removing research delay", async () => {
+  const r = await clearCoalition({ ...demo(), operations: ["run_counterfactual_sensitivity"] });
+  const sc = r.counterfactuals.scenarios.find((s) => s.task === "t1_research");
+  assert(sc.project_delay_before === 2);
+  assert(sc.project_delay_after === 0);
+  assert(almost(sc.payout_delta.research, 8));
+  assert(almost(sc.payout_delta.build, -4));
+  assert(almost(sc.payout_delta.qa, -4));
+});
+
+test("33 determinism: identical canonical output and hash", async () => {
+  const a = await clearCoalition(demo());
+  const b = await clearCoalition(demo());
+  assert(canonicalJson(a) === canonicalJson(b));
+  assert(a.result_sha256 === b.result_sha256);
+});
+
+test("34 shuffle invariance including operations", async () => {
+  const base = demo();
+  base.operations = [
+    "compute_sla_settlement",
+    "audit_contract_incentives",
+    "arbitrate_disputes",
+    "attribute_dag_delay_blame",
+  ];
+  const a = await clearCoalition(base);
+  const shuffled = clone(base);
+  shuffled.coalition.reverse();
+  shuffled.tasks.reverse();
+  shuffled.tasks[0].deps = shuffled.tasks[0].deps.slice().reverse();
+  shuffled.disputes.reverse();
+  shuffled.operations.reverse();
+  const b = await clearCoalition(shuffled);
+  assert(a.result_sha256 === b.result_sha256, `${a.result_sha256} vs ${b.result_sha256}`);
+  assert(canonicalJson(a.operations_run) === canonicalJson(b.operations_run));
+});
+
+test("35 invalid inputs and 64-agent proportional", async () => {
+  const cases = [];
+  const unknown = demo();
+  unknown.extra = 1;
+  cases.push(unknown);
+  const seed = demo();
+  seed.options = { ...(seed.options || {}), seed: 1 };
+  cases.push(seed);
+  const negPool = demo();
+  negPool.contract.total_pool = -1;
+  cases.push(negPool);
+  const negCost = demo();
+  negCost.coalition[0].cost = -1;
+  cases.push(negCost);
+  const empty = demo();
+  empty.coalition = [];
+  cases.push(empty);
+  const missingTasks = demo();
+  delete missingTasks.tasks;
+  cases.push(missingTasks);
+  const unknownAgent = demo();
+  unknownAgent.tasks[0].agent = "nobody";
+  cases.push(unknownAgent);
+  const badQa = demo();
+  badQa.tasks[0].qa_status = "maybe";
+  cases.push(badQa);
+  const qBig = demo();
+  qBig.tasks[0].quality_score = 1.5;
+  cases.push(qBig);
+  const badOp = demo();
+  badOp.operations = ["not_an_op"];
+  cases.push(badOp);
+  const dup = demo();
+  dup.coalition[1].id = "research";
+  cases.push(dup);
+
+  const thirteen = {
+    coalition: Array.from({ length: 13 }, (_, i) => ({ id: `a${i}`, cost: 0 })),
+    tasks: [{ id: "t0", agent: "a0", deps: [], planned_duration: 1, actual_start: 0, actual_end: 1 }],
+    contract: { total_pool: 13, allocation_rule: "shapley" },
+  };
+  cases.push(thirteen);
+
+  const sixtyFive = {
+    coalition: Array.from({ length: 65 }, (_, i) => ({ id: `a${i}`, cost: 0 })),
+    tasks: [{ id: "t0", agent: "a0", deps: [], planned_duration: 1, actual_start: 0, actual_end: 1 }],
+    contract: { total_pool: 1, allocation_rule: "proportional" },
+  };
+  cases.push(sixtyFive);
+
+  for (const c of cases) {
+    const r = await clearCoalition(c);
+    assert(r.status === "invalid_input", `expected invalid for ${JSON.stringify(c).slice(0, 80)}`);
+    const cli = await runCli(c);
+    assert(cli.code === 2, `CLI exit ${cli.code} stderr=${cli.stderr}`);
+  }
+
+  const seedRes = await clearCoalition(seed);
+  assert(seedRes.errors.some((e) => e.includes("options.seed is not supported")));
+
+  const ok64 = {
+    coalition: Array.from({ length: 64 }, (_, i) => ({ id: `a${String(i).padStart(2, "0")}`, cost: 0, weight: 1 })),
+    tasks: Array.from({ length: 64 }, (_, i) => ({
+      id: `t${String(i).padStart(2, "0")}`,
+      agent: `a${String(i).padStart(2, "0")}`,
+      deps: [],
+      planned_duration: 1,
+      actual_start: 0,
+      actual_end: 1,
+      value_weight: 1,
+    })),
+    contract: { total_pool: 64, allocation_rule: "proportional" },
+    operations: ["compute_sla_settlement"],
+  };
+  const r64 = await clearCoalition(ok64);
+  assert(r64.status === "ok", JSON.stringify(r64.errors));
+  const cli64 = await runCli(ok64);
+  assert(cli64.code === 0);
+});
+
+test("36 stdio MCP end-to-end", async () => {
+  const before = listFiles(ROOT);
+  const child = spawn(process.execPath, [join(ROOT, "clearing_mcp_stdio.mjs")], {
+    cwd: ROOT,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stdout = "";
+  child.stdout.on("data", (c) => {
+    stdout += c;
+  });
+  const send = (obj) => child.stdin.write(`${JSON.stringify(obj)}\n`);
+  send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "verify", version: "0" } } });
+  send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+  const input = { ...demo(), operations: ["compute_sla_settlement"] };
+  const tools = [
+    "validate_coalition_contract",
+    "audit_contract_incentives",
+    "attribute_dag_delay_blame",
+    "compute_shapley_clearing",
+    "check_core_stability",
+    "compute_sla_settlement",
+    "arbitrate_disputes",
+    "run_counterfactual_sensitivity",
+    "generate_settlement_receipt",
+    "clear_coalition_step",
+  ];
+  tools.forEach((name, i) => {
+    send({ jsonrpc: "2.0", id: 10 + i, method: "tools/call", params: { name, arguments: input } });
+  });
+  send({
+    jsonrpc: "2.0",
+    id: 99,
+    method: "tools/call",
+    params: { name: "clear_coalition_step", arguments: { coalition: [] } },
+  });
+  child.stdin.end();
+  const code = await new Promise((resolve) => child.on("close", resolve));
+  assert(code === 0);
+  const lines = stdout
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((l) => JSON.parse(l));
+  const init = lines.find((m) => m.id === 1);
+  assert(init.result.engine === "clearing");
+  const listed = lines.find((m) => m.id === 2);
+  assert(listed.result.tools.length === 10);
+  for (let i = 0; i < tools.length; i++) {
+    const msg = lines.find((m) => m.id === 10 + i);
+    assert(msg && msg.result && msg.result.isError !== true, `tool ${tools[i]} failed`);
+    const toolResult = msg.result.structuredContent;
+    const cli = await runTool(tools[i], input);
+    assert(toolResult.result_sha256 === cli.result_sha256, `hash mismatch for ${tools[i]}`);
+  }
+  const bad = lines.find((m) => m.id === 99);
+  assert(bad.result.isError === true);
+  const after = listFiles(ROOT);
+  assert(before.join("|") === after.join("|"), "stdio server wrote files");
+});
+
+test("37 options.seed rejected and counterfactual_max_tasks accepted", async () => {
+  const seed = demo();
+  seed.options = { seed: 7 };
+  const r = await clearCoalition(seed);
+  assert(r.status === "invalid_input");
+  const ok = demo();
+  ok.options = { counterfactual_max_tasks: 8 };
+  const r2 = await clearCoalition({ ...ok, operations: ["run_counterfactual_sensitivity"] });
+  assert(r2.status === "ok");
+  assert(r2.counterfactuals.counterfactual_max_tasks === 8);
+  const bad = demo();
+  bad.options = { counterfactual_max_tasks: 0 };
+  const r3 = await clearCoalition(bad);
+  assert(r3.status === "invalid_input");
+  const unk = demo();
+  unk.options = { mystery: 1 };
+  const r4 = await clearCoalition(unk);
+  assert(r4.status === "invalid_input");
+});
+
+test("38 Worker POST /v1/clear and POST /mcp hash parity with CLI", async () => {
+  const input = { ...demo(), operations: LOCAL_DEFAULT_OPERATIONS.slice() };
+  const cli = await runCli(input);
+  assert(cli.code === 0, cli.stderr);
+  const cliResult = JSON.parse(cli.stdout);
+  const rest = await worker.fetch(
+    new Request("https://clearing.example/v1/clear", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input),
+    }),
+  );
+  const restBody = await rest.json();
+  assert(restBody.result_sha256 === cliResult.result_sha256, "REST hash mismatch");
+  const mcp = await worker.fetch(
+    new Request("https://clearing.example/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "clear_coalition_step", arguments: input },
+      }),
+    }),
+  );
+  const mcpBody = await mcp.json();
+  assert(mcpBody.result.structuredContent.result_sha256 === cliResult.result_sha256, "MCP hash mismatch");
+  const health = await worker.fetch(new Request("https://clearing.example/health"));
+  const healthBody = await health.json();
+  assert(healthBody.engine === "clearing");
+  assert(health.headers.get("access-control-allow-origin") === "*");
+  const card = await worker.fetch(new Request("https://clearing.example/.well-known/agent.json"));
+  assert(card.ok);
+  const sc = await worker.fetch(new Request("https://clearing.example/.well-known/mcp/server-card.json"));
+  assert(sc.ok);
+  const options = await worker.fetch(new Request("https://clearing.example/mcp", { method: "OPTIONS" }));
+  assert(options.status === 204);
+  assert(options.headers.get("access-control-allow-origin") === "*");
+  assert(options.headers.get("access-control-allow-methods") === "GET, POST, OPTIONS");
+  assert(options.headers.get("access-control-allow-headers") === "Content-Type, Accept, Mcp-Session-Id");
+});
+
+async function assertClearHash(body) {
+  const hash = body.result_sha256;
+  const cloneBody = { ...body };
+  delete cloneBody.result_sha256;
+  const expected = await sha256HexWeb(canonicalJson(cloneBody));
+  assert(hash === expected, `stale hash ${hash} != ${expected}`);
+}
+
+test("42 Worker empty body and invalid JSON hash POST /v1/clear", async () => {
+  const empty = await worker.fetch(
+    new Request("https://clearing.example/v1/clear", { method: "POST", body: "" }),
+  );
+  assert(empty.status === 400);
+  const emptyBody = await empty.json();
+  assert(emptyBody.status === "invalid_input");
+  assert(emptyBody.errors.includes("empty body"));
+  await assertClearHash(emptyBody);
+
+  const bad = await worker.fetch(
+    new Request("https://clearing.example/v1/clear", { method: "POST", body: "{bad" }),
+  );
+  assert(bad.status === 400);
+  const badBody = await bad.json();
+  assert(badBody.status === "invalid_input");
+  assert(badBody.errors.includes("input is not valid JSON"));
+  await assertClearHash(badBody);
+});
+
+test("39 Content-Length MCP framing accepted", async () => {
+  const child = spawn(process.execPath, [join(ROOT, "clearing_mcp_stdio.mjs")], {
+    cwd: ROOT,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stdout = "";
+  child.stdout.on("data", (c) => {
+    stdout += c;
+  });
+  const msg = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+  child.stdin.write(`Content-Length: ${Buffer.byteLength(msg)}\r\n\r\n${msg}`);
+  child.stdin.end();
+  const code = await new Promise((resolve) => child.on("close", resolve));
+  assert(code === 0, `stdio exit ${code}`);
+  const headerEnd = stdout.indexOf("\r\n\r\n");
+  assert(headerEnd !== -1, "missing Content-Length framing");
+  const header = stdout.slice(0, headerEnd);
+  const match = header.match(/content-length:\s*(\d+)/i);
+  assert(match, "missing Content-Length header");
+  const framed = stdout.slice(headerEnd + 4, headerEnd + 4 + Number(match[1]));
+  const parsed = JSON.parse(framed);
+  assert(parsed.result.serverInfo.name === "coalition-clearing-referee");
+  assert(parsed.result.engine === "clearing");
+});
+
+test("40 hosted default omits counterfactual", async () => {
+  const input = demo();
+  const local = await clearCoalition(input, { hosted: false });
+  const hosted = await clearCoalition(input, { hosted: true });
+  assert(local.operations_run.includes("run_counterfactual_sensitivity"));
+  assert(!hosted.operations_run.includes("run_counterfactual_sensitivity"));
+  assert(HOSTED_DEFAULT_OPERATIONS.every((op) => hosted.operations_run.includes(op)));
+});
+
+test("41 hosted work budget rejects all-ops max fixture", async () => {
+  const fx = maxFixture();
+  const hostedDefault = await clearCoalition(fx, { hosted: true });
+  assert(hostedDefault.status === "ok", JSON.stringify(hostedDefault.errors));
+  assert(!hostedDefault.operations_run.includes("run_counterfactual_sensitivity"));
+  const allOps = await clearCoalition({ ...fx, operations: LOCAL_DEFAULT_OPERATIONS.slice() }, { hosted: true });
+  assert(allOps.status === "invalid_input");
+  assert(allOps.errors.some((e) => e.includes("work_budget_exceeded")));
+  const localAll = await clearCoalition({ ...fx, operations: LOCAL_DEFAULT_OPERATIONS.slice() }, { hosted: false });
+  assert(localAll.status === "ok", JSON.stringify(localAll.errors));
+});
+
+function auditImports() {
+  const files = [
+    "src/clearing_core.mjs",
+    "clearing_cli.mjs",
+    "clearing_mcp_stdio.mjs",
+    "worker.mjs",
+  ];
+  const importRe = /(?:^|\n)\s*import\s+(?:[^'"\n]+from\s+)?['"]([^'"]+)['"]/g;
+  const problems = [];
+  for (const file of files) {
+    const text = readFileSync(join(ROOT, file), "utf8");
+    let m;
+    const re = new RegExp(importRe);
+    while ((m = re.exec(text))) {
+      const spec = m[1];
+      const ok =
+        spec.startsWith("./") ||
+        spec.startsWith("../") ||
+        spec === "node:crypto" ||
+        spec.startsWith("node:");
+      if (!ok) problems.push(`${file} imports ${spec}`);
+      if (file === "src/clearing_core.mjs" && spec.startsWith("node:")) {
+        problems.push(`core must stay runtime-agnostic, found ${spec}`);
+      }
+      if (file === "worker.mjs" && spec.startsWith("node:")) {
+        problems.push(`worker must not import ${spec}`);
+      }
+    }
+    if (/\brequire\s*\(/.test(text)) problems.push(`${file} uses require()`);
+    if (text.includes("node_modules")) problems.push(`${file} mentions node_modules`);
+  }
+  return problems;
+}
+
+async function run() {
+  const cmd = process.argv[2] || "check";
+  if (cmd === "bench") {
+    const bench = await runBenchmark();
+    console.log(JSON.stringify({ benchmark: bench }));
+    return;
+  }
+  if (cmd !== "check") {
+    console.error("usage: ./verify check");
+    process.exit(1);
+  }
+  for (const t of tests) {
+    try {
+      await t.fn();
+      passed++;
+      console.log(`PASS ${t.name}`);
+    } catch (err) {
+      failed++;
+      console.log(`FAIL ${t.name}: ${err instanceof Error ? err.message : err}`);
+    }
+  }
+
+  const importProblems = auditImports();
+  if (importProblems.length) {
+    failed++;
+    console.log(`FAIL import audit: ${importProblems.join("; ")}`);
+  } else {
+    passed++;
+    console.log("PASS import audit: zero npm packages; core is runtime-agnostic");
+  }
+
+  const benchChild = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [join(ROOT, "verify"), "bench"], {
+      cwd: ROOT,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (c) => {
+      stdout += c;
+    });
+    child.stderr.on("data", (c) => {
+      stderr += c;
+    });
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code, stdout, stderr }));
+  });
+  if (benchChild.code !== 0) {
+    failed++;
+    console.log(`FAIL CPU benchmark: ${benchChild.stderr || benchChild.stdout}`);
+  } else {
+    process.stdout.write(benchChild.stdout);
+  }
+  const benchLine = benchChild.stdout
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.startsWith("{"))
+    .pop();
+  const bench = benchLine ? JSON.parse(benchLine).benchmark : null;
+
+  if (failed) {
+    console.log(`./verify check failed: ${passed}/${passed + failed}`);
+    process.exit(1);
+  }
+  console.log(`./verify check passed: ${passed}/${passed + failed}`);
+  console.log(JSON.stringify({ benchmark: bench }));
+}
+
+run().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

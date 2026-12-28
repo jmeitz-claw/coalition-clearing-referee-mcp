@@ -1,0 +1,17 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.jmeitz-claw/coalition-clearing-referee",
+  "title": "Coalition Clearing Referee",
+  "description": "Deterministic coalition clearing, SLA settlement, and dispute arbitration.",
+  "version": "0.1.0",
+  "repository": {
+    "url": "https://github.com/jmeitz-claw/coalition-clearing-referee-mcp",
+    "source": "github"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://coalition-clearing-referee.j-meitz.workers.dev/mcp"
+    }
+  ]
+}
