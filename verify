@@ -18,6 +18,7 @@ import {
   sha256HexWeb,
 } from "./src/clearing_core.mjs";
 import worker from "./worker.mjs";
+import { escapeHtml } from "./src/worker_meta.mjs";
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const tests = [];
@@ -831,7 +832,7 @@ test("38 Worker POST /v1/clear and POST /mcp hash parity with CLI", async () => 
   const options = await worker.fetch(new Request("https://clearing.example/mcp", { method: "OPTIONS" }));
   assert(options.status === 204);
   assert(options.headers.get("access-control-allow-origin") === "*");
-  assert(options.headers.get("access-control-allow-methods") === "GET, POST, OPTIONS");
+  assert(options.headers.get("access-control-allow-methods") === "GET, HEAD, POST, OPTIONS");
   assert(options.headers.get("access-control-allow-headers") === "Content-Type, Accept, Mcp-Session-Id");
 });
 
@@ -909,9 +910,382 @@ test("41 hosted work budget rejects all-ops max fixture", async () => {
   assert(localAll.status === "ok", JSON.stringify(localAll.errors));
 });
 
+async function workerGet(path, headers = {}) {
+  return worker.fetch(new Request(`https://clearing.example${path}`, { method: "GET", headers }));
+}
+
+async function workerHead(path, headers = {}) {
+  return worker.fetch(new Request(`https://clearing.example${path}`, { method: "HEAD", headers }));
+}
+
+function assertCors(res) {
+  assert(res.headers.get("access-control-allow-origin") === "*", "missing CORS origin");
+}
+
+function assertDiscoveryCache(res) {
+  assert(res.headers.get("cache-control") === "public, max-age=300", `cache ${res.headers.get("cache-control")}`);
+}
+
+function headerEntries(res) {
+  return [...res.headers.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+}
+
+async function assertHeadMatchesGet(path, getRes, headers = {}) {
+  const head = await workerHead(path, headers);
+  assert(head.status === getRes.status, `HEAD ${path} status ${head.status}`);
+  const body = await head.text();
+  assert(body === "", `HEAD ${path} body not empty`);
+  const getHeaders = headerEntries(getRes);
+  const headHeaders = headerEntries(head);
+  assert(
+    JSON.stringify(headHeaders) === JSON.stringify(getHeaders),
+    `HEAD ${path} headers ${JSON.stringify(headHeaders)} != GET ${JSON.stringify(getHeaders)}`,
+  );
+  assertCors(head);
+}
+
+test("43 GET / service index JSON and HEAD empty body", async () => {
+  const res = await workerGet("/");
+  assert(res.status === 200);
+  assert((res.headers.get("content-type") || "").includes("application/json"));
+  assertCors(res);
+  assertDiscoveryCache(res);
+  const body = await res.json();
+  assert(body.name === "Coalition Clearing Referee");
+  assert(body.version === "0.1.1");
+  assert(body.engine_version === "0.1.0");
+  assert(body.registry_name === "io.github.jmeitz-claw/coalition-clearing-referee");
+  assert(body.repository === "https://github.com/jmeitz-claw/coalition-clearing-referee-mcp");
+  assert(body.links.mcp.endsWith("/mcp"));
+  assert(body.links.clear.endsWith("/v1/clear"));
+  assert(body.links.health.endsWith("/health"));
+  assert(body.links.agent_card.endsWith("/.well-known/agent.json"));
+  assert(body.links.agent_card_alias.endsWith("/.well-known/agent-card.json"));
+  assert(body.links.mcp_server_card.endsWith("/.well-known/mcp/server-card.json"));
+  assert(res.headers.get("vary") === "Accept");
+  await assertHeadMatchesGet("/", res);
+});
+
+test("44 GET / HTML when Accept prefers text/html and values are escaped", async () => {
+  const res = await workerGet("/", { accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8" });
+  assert(res.status === 200);
+  assert((res.headers.get("content-type") || "").includes("text/html"));
+  assertCors(res);
+  const html = await res.text();
+  assert(!/<script/i.test(html), "HTML must not include scripts");
+  assert(html.includes("Coalition Clearing Referee"));
+  assert(html.includes("0.1.1"));
+  assert(html.includes("0.1.0"));
+  const escaped = await workerGet("/", { accept: "text/html" });
+  const page = await escaped.text();
+  assert(!page.includes("<script"));
+  const jsonPreferred = await workerGet("/", { accept: "application/json, text/html;q=0.1" });
+  assert((jsonPreferred.headers.get("content-type") || "").includes("application/json"));
+  const browser = await workerGet("/", { accept: "text/html;q=0.9, */*" });
+  assert((browser.headers.get("content-type") || "").includes("text/html"), "browser Accept should get HTML");
+  assert(browser.headers.get("vary") === "Accept");
+  const tie = await workerGet("/", { accept: "text/html, application/json" });
+  assert((tie.headers.get("content-type") || "").includes("text/html"), "equal q should prefer HTML");
+  await assertHeadMatchesGet("/", browser, { accept: "text/html;q=0.9, */*" });
+  assert(escapeHtml(`<img src="x" onerror="alert(1)">`) === "&lt;img src=&quot;x&quot; onerror=&quot;alert(1)&quot;&gt;");
+  assert(escapeHtml("a&b") === "a&amp;b");
+});
+
+test("45 robots.txt and favicon.ico", async () => {
+  const robots = await workerGet("/robots.txt");
+  assert(robots.status === 200);
+  assert((robots.headers.get("content-type") || "").includes("text/plain"));
+  assertCors(robots);
+  assertDiscoveryCache(robots);
+  const text = await robots.text();
+  assert(text.includes("User-agent: *"));
+  assert(text.includes("Allow: /"));
+  assert(text.includes("/.well-known/agent.json"));
+  await assertHeadMatchesGet("/robots.txt", robots);
+
+  const fav = await workerGet("/favicon.ico");
+  assert(fav.status === 204);
+  assertCors(fav);
+  assert((await fav.text()) === "");
+  const favHead = await workerHead("/favicon.ico");
+  assert(favHead.status === 204);
+  assert((await favHead.text()) === "");
+  assertCors(favHead);
+});
+
+test("46 agent-card.json is byte-identical to agent.json", async () => {
+  const a = await workerGet("/.well-known/agent.json");
+  const b = await workerGet("/.well-known/agent-card.json");
+  assert(a.status === 200 && b.status === 200);
+  assertCors(a);
+  assertCors(b);
+  assertDiscoveryCache(a);
+  assertDiscoveryCache(b);
+  const left = await a.text();
+  const right = await b.text();
+  assert(left === right, "agent-card.json body mismatch");
+  await assertHeadMatchesGet("/.well-known/agent-card.json", b);
+  await assertHeadMatchesGet("/.well-known/agent.json", a);
+});
+
+test("47 mcp.json and /mcp/server-card aliases match server-card.json", async () => {
+  const canonical = await workerGet("/.well-known/mcp/server-card.json");
+  const body = await canonical.text();
+  assert(canonical.status === 200);
+  assertDiscoveryCache(canonical);
+  for (const path of ["/.well-known/mcp.json", "/mcp/server-card", "/mcp/server-card.json"]) {
+    const res = await workerGet(path);
+    assert(res.status === 200, `${path} status ${res.status}`);
+    assertCors(res);
+    assertDiscoveryCache(res);
+    assert((await res.text()) === body, `${path} body mismatch`);
+    await assertHeadMatchesGet(path, res);
+  }
+});
+
+test("48 ai-catalog.json single server entry", async () => {
+  const res = await workerGet("/.well-known/ai-catalog.json");
+  assert(res.status === 200);
+  assertCors(res);
+  assertDiscoveryCache(res);
+  const body = await res.json();
+  assert(body.specVersion === "1.0");
+  assert(Array.isArray(body.entries) && body.entries.length === 1);
+  const entry = body.entries[0];
+  assert(entry.displayName === "Coalition Clearing Referee" || entry.name === "Coalition Clearing Referee");
+  assert(String(entry.mcp_endpoint).endsWith("/mcp"));
+  assert(String(entry.agent_card_url).endsWith("/.well-known/agent.json"));
+  assert(entry.registry_name === "io.github.jmeitz-claw/coalition-clearing-referee");
+  assert(entry.repository === "https://github.com/jmeitz-claw/coalition-clearing-referee-mcp");
+  await assertHeadMatchesGet("/.well-known/ai-catalog.json", res);
+});
+
+test("49 owners.json has no personal data", async () => {
+  const res = await workerGet("/.well-known/owners.json");
+  assert(res.status === 200);
+  assertCors(res);
+  assertDiscoveryCache(res);
+  const text = await res.text();
+  const body = JSON.parse(text);
+  assert(canonicalJson(body) === canonicalJson({
+    owners: [{ github: "jmeitz-claw" }],
+    repository: "https://github.com/jmeitz-claw/coalition-clearing-referee-mcp",
+  }));
+  assert(!/@/.test(text), "owners.json must not contain email");
+  assert(!/meitz@/i.test(text));
+  assert(!/yahoo/i.test(text));
+  await assertHeadMatchesGet("/.well-known/owners.json", res);
+});
+
+test("50 unknown path JSON 404, POST / 405, OAuth paths stay 404", async () => {
+  const missing = await workerGet("/no-such-route");
+  assert(missing.status === 404);
+  assertCors(missing);
+  const body = await missing.json();
+  assert(body.error === "not_found");
+  assert(body.path === "/no-such-route");
+  assert(body.see === "/");
+
+  const postRoot = await worker.fetch(new Request("https://clearing.example/", { method: "POST", body: "{}" }));
+  assert(postRoot.status === 405);
+  assert(postRoot.headers.get("allow") === "GET, HEAD, OPTIONS");
+  assertCors(postRoot);
+
+  const putHealth = await worker.fetch(new Request("https://clearing.example/health", { method: "PUT" }));
+  assert(putHealth.status === 405);
+  assert(putHealth.headers.get("allow") === "GET, HEAD, OPTIONS");
+
+  const healthGet = await workerGet("/health");
+  assert(healthGet.status === 200);
+  await assertHeadMatchesGet("/health", healthGet);
+
+  for (const path of [
+    "/.well-known/oauth-protected-resource",
+    "/.well-known/oauth-protected-resource/mcp",
+    "/.well-known/oauth-authorization-server",
+    "/.well-known/oauth-authorization-server/mcp",
+  ]) {
+    const res = await workerGet(path);
+    assert(res.status === 404, `${path} should stay 404`);
+    const oauth = await res.json();
+    assert(oauth.error === "not_found");
+    assertCors(res);
+  }
+});
+
+test("51 GET /mcp stays 405 with Allow header", async () => {
+  const res = await workerGet("/mcp");
+  assert(res.status === 405);
+  assert(res.headers.get("allow") === "POST, OPTIONS");
+  assertCors(res);
+  const head = await workerHead("/mcp");
+  assert(head.status === 405);
+  assert(head.headers.get("allow") === "POST, OPTIONS");
+  assert((await head.text()) === "");
+});
+
+function auditWorkerExports() {
+  const text = readFileSync(join(ROOT, "worker.mjs"), "utf8");
+  const problems = [];
+  const named = [];
+  const exportRe = /(?:^|\n)\s*export\s+(?:async\s+)?(?:function|class|const|let|var|\{)/g;
+  let m;
+  while ((m = exportRe.exec(text))) named.push(m[0].trim());
+  if (/(?:^|\n)\s*export\s+(?:const|let|var)\s+/.test(text)) {
+    problems.push("worker.mjs must not export string/constants");
+  }
+  if (/(?:^|\n)\s*export\s+(?:async\s+)?function\s+/.test(text)) {
+    problems.push("worker.mjs must not export helper functions");
+  }
+  if (!/(?:^|\n)\s*export\s+default\s+/.test(text)) {
+    problems.push("worker.mjs must export default fetch handler");
+  }
+  const allowedClass = /(?:^|\n)\s*export\s+class\s+[A-Z][A-Za-z0-9_]*/g;
+  const classes = text.match(allowedClass) || [];
+  if (named.length && classes.length === 0 && /(?:^|\n)\s*export\s+(?!default)/.test(text)) {
+    problems.push(`unexpected named exports: ${named.join(", ")}`);
+  }
+  return problems;
+}
+
+function findWranglerBin() {
+  const candidates = [
+    process.env.WRANGLER_BIN,
+    join(ROOT, "node_modules", ".bin", "wrangler"),
+    "/tmp/ccr-wrangler/node_modules/.bin/wrangler",
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    try {
+      if (statSync(candidate).isFile()) return candidate;
+    } catch {
+      // continue
+    }
+  }
+  return null;
+}
+
+function runCmd(command, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      cwd: opts.cwd || ROOT,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, ...(opts.env || {}) },
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (c) => {
+      stdout += c;
+    });
+    child.stderr.on("data", (c) => {
+      stderr += c;
+    });
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code, stdout, stderr, child }));
+  });
+}
+
+async function ensureWrangler() {
+  const existing = findWranglerBin();
+  if (existing) return existing;
+  const prefix = "/tmp/ccr-wrangler";
+  await runCmd("mkdir", ["-p", prefix]);
+  const init = await runCmd("npm", ["init", "-y"], { cwd: prefix });
+  if (init.code !== 0) throw new Error(`npm init failed: ${init.stderr || init.stdout}`);
+  const install = await runCmd("npm", ["install", "--no-fund", "--no-audit", "wrangler@4.177.0"], { cwd: prefix });
+  if (install.code !== 0) throw new Error(`wrangler install failed: ${install.stderr || install.stdout}`);
+  const bin = join(prefix, "node_modules", ".bin", "wrangler");
+  if (!statSync(bin).isFile()) throw new Error("wrangler binary missing after install");
+  return bin;
+}
+
+async function waitForHttp(url, timeoutMs = 30000) {
+  const start = Date.now();
+  let last = "";
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const res = await fetch(url);
+      if (res.ok || res.status === 404 || res.status === 405) return;
+      last = `status ${res.status}`;
+    } catch (err) {
+      last = err instanceof Error ? err.message : String(err);
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  throw new Error(`runtime did not become ready: ${last}`);
+}
+
+async function workersRuntimeCheck() {
+  const wrangler = await ensureWrangler();
+  const port = 18787;
+  const child = spawn(wrangler, ["dev", "--local", "--ip", "127.0.0.1", "--port", String(port)], {
+    cwd: ROOT,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, WRANGLER_SEND_METRICS: "false" },
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (c) => {
+    stdout += c;
+  });
+  child.stderr.on("data", (c) => {
+    stderr += c;
+  });
+  const kill = () => {
+    if (!child.killed) child.kill("SIGTERM");
+  };
+  try {
+    await waitForHttp(`http://127.0.0.1:${port}/health`);
+    const root = await fetch(`http://127.0.0.1:${port}/`);
+    if (root.status !== 200) throw new Error(`GET / status ${root.status}`);
+    const health = await fetch(`http://127.0.0.1:${port}/health`);
+    if (health.status !== 200) throw new Error(`GET /health status ${health.status}`);
+    const healthBody = await health.json();
+    if (healthBody.engine !== "clearing") throw new Error("health engine mismatch");
+    const listed = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    if (listed.status !== 200) throw new Error(`POST /mcp tools/list status ${listed.status}`);
+    const listedBody = await listed.json();
+    if (!listedBody.result || listedBody.result.tools.length !== 10) {
+      throw new Error("tools/list did not return 10 tools");
+    }
+    const demo = loadJson("demo_input.json");
+    const clear = await fetch(`http://127.0.0.1:${port}/v1/clear`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(demo),
+    });
+    if (clear.status !== 200) throw new Error(`POST /v1/clear status ${clear.status}`);
+    const clearBody = await clear.json();
+    if (clearBody.status !== "ok" || !clearBody.result_sha256) {
+      throw new Error("demo clear failed on Workers runtime");
+    }
+    return {
+      check: "wrangler dev --local",
+      wrangler,
+      port,
+      root: root.status,
+      health: health.status,
+      tools_list: listedBody.result.tools.length,
+      clear_status: clearBody.status,
+      result_sha256: clearBody.result_sha256,
+      log: `${stdout}\n${stderr}`.trim().split("\n").slice(-12).join("\n"),
+    };
+  } catch (err) {
+    const detail = `${err instanceof Error ? err.message : err}\n${stdout}\n${stderr}`;
+    throw new Error(detail);
+  } finally {
+    kill();
+    await new Promise((r) => setTimeout(r, 300));
+  }
+}
+
 function auditImports() {
   const files = [
     "src/clearing_core.mjs",
+    "src/worker_meta.mjs",
     "clearing_cli.mjs",
     "clearing_mcp_stdio.mjs",
     "worker.mjs",
@@ -930,8 +1304,8 @@ function auditImports() {
         spec === "node:crypto" ||
         spec.startsWith("node:");
       if (!ok) problems.push(`${file} imports ${spec}`);
-      if (file === "src/clearing_core.mjs" && spec.startsWith("node:")) {
-        problems.push(`core must stay runtime-agnostic, found ${spec}`);
+      if ((file === "src/clearing_core.mjs" || file === "src/worker_meta.mjs") && spec.startsWith("node:")) {
+        problems.push(`${file} must stay runtime-agnostic, found ${spec}`);
       }
       if (file === "worker.mjs" && spec.startsWith("node:")) {
         problems.push(`worker must not import ${spec}`);
@@ -972,6 +1346,25 @@ async function run() {
   } else {
     passed++;
     console.log("PASS import audit: zero npm packages; core is runtime-agnostic");
+  }
+
+  const exportProblems = auditWorkerExports();
+  if (exportProblems.length) {
+    failed++;
+    console.log(`FAIL worker export audit: ${exportProblems.join("; ")}`);
+  } else {
+    passed++;
+    console.log("PASS worker export audit: worker.mjs exports only the default fetch handler");
+  }
+
+  try {
+    const runtime = await workersRuntimeCheck();
+    passed++;
+    console.log(`PASS workers runtime startup: ${runtime.check}`);
+    console.log(JSON.stringify({ workers_runtime: runtime }));
+  } catch (err) {
+    failed++;
+    console.log(`FAIL workers runtime startup: ${err instanceof Error ? err.message : err}`);
   }
 
   const benchChild = await new Promise((resolve, reject) => {

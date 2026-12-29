@@ -1,6 +1,6 @@
 # Coalition Clearing Referee
 
-Deterministic, zero-dependency JavaScript runtime for **agent coalition clearing and SLA dispute arbitration**. Engine id: `clearing`. Version: `0.1.0`.
+Deterministic, zero-dependency JavaScript runtime for **agent coalition clearing and SLA dispute arbitration**. Engine id: `clearing`. Engine version: `0.1.0`. Hosted Worker version: `0.1.1`.
 
 The referee takes a coalition of agents (costs, reserves, weights), a task DAG with planned and actual timing, QA outcomes and SLA deadlines, a payout contract, and optional disputes. It returns:
 
@@ -19,6 +19,7 @@ No LLM, no network, no storage, no `Math.random`, no clock. SHA-256 uses Web Cry
 | `clearing_cli.mjs` | stdin JSON → canonical JSON stdout |
 | `clearing_mcp_stdio.mjs` | JSON-RPC 2.0 stdio MCP server (10 tools) |
 | `worker.mjs` + `wrangler.toml` | Stateless Worker: Streamable HTTP MCP + REST |
+| `src/worker_meta.mjs` | Discovery metadata and Accept/HTML helpers imported by the Worker |
 | `demo_input.json` | Spec demo fixture |
 | `fixtures/glove_input.json` | Glove-game core / marginal-contribution fixture |
 | `./verify check` | 36+ deterministic tests, import audit, CPU benchmark |
@@ -83,7 +84,7 @@ On the 12-agent × 128-task fixture, the hosted default stays inside the budget.
 
 If a hosted request exceeds the budget, the Worker returns `invalid_input` with `work_budget_exceeded` and tells the caller to request operations separately. The local CLI has no work budget beyond the schema caps (64 agents, 128 tasks).
 
-On the 12-agent × 128-task fixture, `./verify check` reports local Node CPU milliseconds per operation and for the combined defaults. Those box timings are not Cloudflare Workers CPU. Live check on 2026-12-28: the deployed Worker returned HTTP 200 with `status: "ok"` on 6/6 hosted-default requests for that 12-agent × 128-task fixture, with no Error 1102 (CPU limit exceeded), and its `result_sha256` matched the local CLI run with the same 8 operations. Cloudflare does not expose per-request CPU milliseconds in the response, so the exact live CPU time is not recorded; the successful responses show the hosted default completed within the Workers CPU limit.
+On the 12-agent × 128-task fixture, `./verify check` reports local Node CPU milliseconds per operation and for the combined defaults. Those box timings are not Cloudflare Workers CPU. Actual Workers CPU must be measured live after deployment. Sample local measurement from `./verify check`: combined local default **8.689 ms**, combined hosted default **5.097 ms**.
 
 `POST /v1/clear` and `POST /mcp` use the same input and output as the CLI. Pass an explicit `operations` list when you need the same `result_sha256` on local and hosted surfaces, because the omitted-`operations` defaults differ.
 
@@ -141,23 +142,27 @@ Each role tool takes the same input object and forces its own operation.
 
 ## Worker endpoints
 
-- `POST /mcp` — Streamable HTTP MCP, JSON responses, no sessions
-- `POST /v1/clear` — REST JSON, same schema as the CLI
-- `GET /health`
-- `GET /.well-known/agent.json` — A2A Agent Card
-- `GET /.well-known/mcp/server-card.json`
+| Method | Path | Role |
+|---|---|---|
+| `GET`, `HEAD` | `/` | Service index JSON, or tiny HTML when `Accept` prefers `text/html` |
+| `POST` | `/mcp` | Streamable HTTP MCP, JSON responses, no sessions |
+| `GET`, `HEAD` | `/mcp` | HTTP 405 with `Allow: POST, OPTIONS` |
+| `POST` | `/v1/clear` | REST JSON, same schema as the CLI |
+| `GET`, `HEAD` | `/health` | Liveness |
+| `GET`, `HEAD` | `/.well-known/agent.json` | A2A Agent Card |
+| `GET`, `HEAD` | `/.well-known/agent-card.json` | Same body as `/.well-known/agent.json` |
+| `GET`, `HEAD` | `/.well-known/mcp/server-card.json` | MCP server card |
+| `GET`, `HEAD` | `/.well-known/mcp.json` | Same body as the MCP server card |
+| `GET`, `HEAD` | `/mcp/server-card` | Same body as the MCP server card |
+| `GET`, `HEAD` | `/mcp/server-card.json` | Same body as the MCP server card |
+| `GET`, `HEAD` | `/.well-known/ai-catalog.json` | Single-entry AI catalog |
+| `GET`, `HEAD` | `/.well-known/owners.json` | GitHub owner + repository |
+| `GET`, `HEAD` | `/robots.txt` | Allow all crawlers |
+| `GET`, `HEAD` | `/favicon.ico` | HTTP 204 |
 
-Responses include CORS headers (`Access-Control-Allow-Origin: *`). `OPTIONS` returns HTTP 204 so browser MCP clients can preflight.
+Responses include CORS headers (`Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: GET, HEAD, POST, OPTIONS`). `OPTIONS` returns HTTP 204 so browser MCP clients can preflight. Static discovery documents use `Cache-Control: public, max-age=300`. `GET /` sends `Vary: Accept`. Unsupported methods on known discovery paths return HTTP 405 with `Allow: GET, HEAD, OPTIONS`. Unknown paths return HTTP 404 JSON `{"error":"not_found","path":...,"see":"/"}`. `/.well-known/oauth-protected-resource` and `/.well-known/oauth-authorization-server` stay 404 because this Worker has no OAuth. `worker.mjs` exports only the default fetch handler so the Workers runtime can boot.
 
-Live deployment (Cloudflare Workers Free Tier, stateless, no bindings): `https://coalition-clearing-referee.j-meitz.workers.dev`
-
-- MCP (Streamable HTTP): `POST https://coalition-clearing-referee.j-meitz.workers.dev/mcp`
-- REST: `POST https://coalition-clearing-referee.j-meitz.workers.dev/v1/clear`
-- A2A Agent Card: `GET https://coalition-clearing-referee.j-meitz.workers.dev/.well-known/agent.json`
-- MCP Server Card: `GET https://coalition-clearing-referee.j-meitz.workers.dev/.well-known/mcp/server-card.json`
-- Health: `GET https://coalition-clearing-referee.j-meitz.workers.dev/health`
-
-Live verification on 2026-12-28 returned HTTP 200 for `/health`, the Agent Card, and the Server Card, and HTTP 204 with CORS headers for `OPTIONS /mcp`. `POST /v1/clear` and `POST /mcp` `tools/call` (`clear_coalition_step`) on `demo_input.json` returned the same `result_sha256` as `node clearing_cli.mjs` for the same operations, both with the explicit operations list and with `operations` omitted (hosted 8-operation default). The glove fixture upheld `L` and rejected `R1` and `R2`. Empty and invalid-JSON bodies returned HTTP 400 with a `result_sha256` that matches the recomputed canonical hash. The 12-agent × 128-task fixture with `operations` omitted returned HTTP 200 on all 6 live requests.
+This repository does not deploy the Worker.
 
 ## Caps and rejections
 
@@ -171,7 +176,7 @@ Rejected as `invalid_input`: unknown fields, `options.seed`, DAG cycles, `actual
 ./verify check
 ```
 
-Runs the spec tests (including glove-game marginal contribution, shuffle invariance, cycle detection, zero-basis fallback, `penalty_capped`, `options.seed` rejection, stdio MCP, and Worker hash parity), a zero-npm import audit, and a CPU benchmark on the 12×128 fixture.
+Runs the spec tests (including glove-game marginal contribution, shuffle invariance, cycle detection, zero-basis fallback, `penalty_capped`, `options.seed` rejection, stdio MCP, Worker hash parity, and discovery routes), a zero-npm import audit, a Worker export audit, a local `wrangler dev --local` startup check, and a CPU benchmark on the 12×128 fixture.
 
 ## License
 

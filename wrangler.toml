@@ -1,6 +1,7 @@
 name = "coalition-clearing-referee"
 main = "worker.mjs"
 compatibility_date = "2026-12-01"
-workers_dev = true
+workers_dev = false
 
 # Stateless Worker: no KV, R2, or Durable Object bindings.
+# Do not deploy without explicit approval.

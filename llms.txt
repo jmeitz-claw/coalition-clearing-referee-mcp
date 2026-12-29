@@ -1,6 +1,6 @@
 # Coalition Clearing Referee
 
-> Deterministic, zero-LLM referee for multi-agent coalition clearing, DAG delay blame, SLA settlement, and dispute arbitration. Engine id: `clearing`. Version: `0.1.0`.
+> Deterministic, zero-LLM referee for multi-agent coalition clearing, DAG delay blame, SLA settlement, and dispute arbitration. Engine id: `clearing`. Engine version: `0.1.0`. Hosted Worker version: `0.1.1`.
 
 ## What it does
 
@@ -10,8 +10,7 @@ Takes a coalition of agents, a task DAG with planned and actual timing, QA outco
 
 - CLI: `node clearing_cli.mjs` — stdin JSON, canonical JSON stdout, exit 0 on `ok`, exit 2 on `invalid_input`
 - stdio MCP: `node clearing_mcp_stdio.mjs` — JSON-RPC 2.0, newline-delimited JSON and Content-Length framing
-- Cloudflare Worker: `POST /mcp`, `POST /v1/clear`, `GET /health`, `GET /.well-known/agent.json`, `GET /.well-known/mcp/server-card.json`
-- Live Worker (Cloudflare Workers Free Tier, stateless): `https://coalition-clearing-referee.j-meitz.workers.dev` — `POST /mcp`, `POST /v1/clear`, `GET /health`, `GET /.well-known/agent.json`, `GET /.well-known/mcp/server-card.json`. Verified live on 2026-12-28: those endpoints returned HTTP 200, and `result_sha256` for `demo_input.json` and the 12-agent × 128-task hosted default matched the local CLI for the same operations.
+- Cloudflare Worker: `POST /mcp`, `POST /v1/clear`, `GET /health`, `GET /`, discovery documents under `/.well-known/` (`agent.json`, `agent-card.json`, `mcp.json`, `mcp/server-card.json`, `ai-catalog.json`, `owners.json`), `/robots.txt`
 
 ## MCP tools
 
