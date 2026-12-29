@@ -84,7 +84,7 @@ On the 12-agent × 128-task fixture, the hosted default stays inside the budget.
 
 If a hosted request exceeds the budget, the Worker returns `invalid_input` with `work_budget_exceeded` and tells the caller to request operations separately. The local CLI has no work budget beyond the schema caps (64 agents, 128 tasks).
 
-On the 12-agent × 128-task fixture, `./verify check` reports local Node CPU milliseconds per operation and for the combined defaults. Those box timings are not Cloudflare Workers CPU. Actual Workers CPU must be measured live after deployment. Sample local measurement from `./verify check`: combined local default **8.689 ms**, combined hosted default **5.097 ms**.
+On the 12-agent × 128-task fixture, `./verify check` reports local Node CPU milliseconds per operation and for the combined defaults. Those box timings are not Cloudflare Workers CPU. Live check on 2026-12-28 (v0.1.0): the deployed Worker returned HTTP 200 with `status: "ok"` on 6/6 hosted-default requests for that 12-agent × 128-task fixture, with no Error 1102 (CPU limit exceeded), and its `result_sha256` matched the local CLI run with the same 8 operations. Cloudflare does not expose per-request CPU milliseconds in the response, so the exact live CPU time is not recorded; the successful responses show the hosted default completed within the Workers CPU limit. Actual Workers CPU must be measured live after deployment. Sample local measurement from `./verify check`: combined local default **8.689 ms**, combined hosted default **5.097 ms**.
 
 `POST /v1/clear` and `POST /mcp` use the same input and output as the CLI. Pass an explicit `operations` list when you need the same `result_sha256` on local and hosted surfaces, because the omitted-`operations` defaults differ.
 
@@ -162,7 +162,24 @@ Each role tool takes the same input object and forces its own operation.
 
 Responses include CORS headers (`Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: GET, HEAD, POST, OPTIONS`). `OPTIONS` returns HTTP 204 so browser MCP clients can preflight. Static discovery documents use `Cache-Control: public, max-age=300`. `GET /` sends `Vary: Accept`. Unsupported methods on known discovery paths return HTTP 405 with `Allow: GET, HEAD, OPTIONS`. Unknown paths return HTTP 404 JSON `{"error":"not_found","path":...,"see":"/"}`. `/.well-known/oauth-protected-resource` and `/.well-known/oauth-authorization-server` stay 404 because this Worker has no OAuth. `worker.mjs` exports only the default fetch handler so the Workers runtime can boot.
 
-This repository does not deploy the Worker.
+## Live deployment
+
+Live deployment (Cloudflare Workers Free Tier, stateless, no bindings): `https://coalition-clearing-referee.j-meitz.workers.dev`
+
+Worker v0.1.1 is live (deployed 2026-12-29 at approximately 5:24 PM ET). MCP Registry: `io.github.jmeitz-claw/coalition-clearing-referee@0.1.1`.
+
+- MCP (Streamable HTTP): `POST https://coalition-clearing-referee.j-meitz.workers.dev/mcp`
+- REST: `POST https://coalition-clearing-referee.j-meitz.workers.dev/v1/clear`
+- A2A Agent Card: `GET https://coalition-clearing-referee.j-meitz.workers.dev/.well-known/agent.json`
+- MCP Server Card: `GET https://coalition-clearing-referee.j-meitz.workers.dev/.well-known/mcp/server-card.json`
+- Health: `GET https://coalition-clearing-referee.j-meitz.workers.dev/health`
+- Discovery routes added in v0.1.1: `/`, `/robots.txt`, `/.well-known/agent-card.json`, `/.well-known/mcp.json`, `/.well-known/ai-catalog.json`, `/.well-known/owners.json`
+
+`wrangler.toml` sets `workers_dev = true` so the Worker is served at this workers.dev URL. Do not deploy changes without explicit approval.
+
+Live verification of v0.1.1 on 2026-12-29 at approximately 5:25 PM ET: all new discovery routes returned HTTP 200, and `/favicon.ico` returned HTTP 204. `/health` reported `worker_version` `0.1.1`. MCP `tools/list` returned 10 tools. `POST /v1/clear` on the demo input returned `result_sha256` `eabc5ff7853b3e453094e4cceac6c36c1d1e963df37cc2da4779ef81442a5b5d`, matching the CLI.
+
+Earlier live verification of v0.1.0 on 2026-12-28 returned HTTP 200 for `/health`, the Agent Card, and the Server Card, and HTTP 204 with CORS headers for `OPTIONS /mcp`. `POST /v1/clear` and `POST /mcp` `tools/call` (`clear_coalition_step`) on `demo_input.json` returned the same `result_sha256` as `node clearing_cli.mjs` for the same operations, both with the explicit operations list and with `operations` omitted (hosted 8-operation default). The glove fixture upheld `L` and rejected `R1` and `R2`. Empty and invalid-JSON bodies returned HTTP 400 with a `result_sha256` that matches the recomputed canonical hash. The 12-agent × 128-task fixture with `operations` omitted returned HTTP 200 on all 6 live requests.
 
 ## Caps and rejections
 
